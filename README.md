@@ -1,13 +1,13 @@
 # xmip-core-transport-iec-60870-5-104
 
-IEC 60870-5-104 transport: one ASDU is one Stream, the APCI sequence numbers beside it; a Location listens as the controlled station or connects as the controlling one. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+IEC 60870-5-104 transport: the grid's telecontrol protocol over the Transmission Control Protocol (TCP), port 2404 by the standard. One application service data unit (ASDU), at most 249 bytes, is one Stream; the application protocol control information (APCI) around it, with its sequence numbers, is the transport's, and what the ASDU says is a contract's. A Receive Location listens at its address as the controlled station and hands each information (I) frame's ASDU up; a Send Location connects as the controlling station to the station its target names, says STARTDT (start data transfer) and sends one. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16) (`transport::serving::Serving`): a peer that connects between two receives is queued and taken by the next, where until 2026-09-27 each receive bound a listener of its own and a peer between receives was refused.
+A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`, `transport::serving::Serving`): a peer that connects between two receives is queued and taken by the next. An arrival's origin carries what the APCI knew, `iec104://<peer>?send=5`, and the controlling station's address is the peer the identity gates read.
 
 ## Acknowledgement
 
 The controlling station is acknowledged after the whole receive cycle: it
-waits for the S frame that acknowledges its I frame. Accepted sends that S
+waits for the supervisory (S) frame that acknowledges its I frame. Accepted sends that S
 frame. Refused confirms a command (cause activation or deactivation)
 negatively: the ASDU mirrored with the confirmation cause and the P/N bit set
 (IEC 60870-5-101 section 7.2.3), in an I frame that acknowledges it, so it is
@@ -21,17 +21,30 @@ connection the same way (`transport::answer::Answer`). Each ASDU arrives
 whole, and a Receive Location
 keeps the controlling stations' connections open between their I frames
 (`transport::serving::Serving`), taking the next ASDU from whichever sends
-first; until 2026-10-02 a receive read one station's ASDUs until it said
-STOPDT or closed, and acknowledged each as it read it. A Send Location keeps
+first. A Send Location keeps
 its connection to each controlled station (`transport::Pool`), STARTDT said
 once and I frame after I frame in sequence on it; a negative confirmation
 keeps the connection, and a close unacknowledged ends it, the next send
-opening another. Until 2026-10-21 every send connected, said STARTDT, sent
-its one I frame and STOPDT.
+opening another.
+
+## Security
+
+- **The wire.** In the clear, both sides: plain TCP. A Receive Location listens without the node's guard.
+- **What it presents.** Nothing. A Location naming a secret is refused as its node starts.
+- **Not spoken yet.** IEC 62351, the standard's Transport Layer Security (TLS) profile and its authentication (open problem 278).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `timeout`, and `SCHEMES`, `iec104`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code is behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an IEC 104 Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the setting and the scheme `iec104`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration).
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `timeout` | both | optional | the wait for a connection or a stalled peer; unbounded if absent |
+
+## Not built yet
+
+- A window `k` wider than one: each I frame is acknowledged before the next goes.
+- The timeouts `t1` to `t3`.
 
 ## Verification
 
