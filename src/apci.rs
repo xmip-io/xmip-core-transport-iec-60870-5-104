@@ -4,7 +4,7 @@
 //! numbers, S for an acknowledgement, U for the start, stop and test
 //! commands.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use transport::error::{Result, classify, protocol_error};
 
@@ -53,7 +53,8 @@ pub fn encode(apdu: &Apdu) -> Result<Vec<u8>> {
             if asdu.len() > MAX_ASDU {
                 return Err(protocol_error("an ASDU over what one APDU carries"));
             }
-            out[1] = u8::try_from(4 + asdu.len()).unwrap_or(u8::MAX);
+            out[1] = u8::try_from(4 + asdu.len())
+                .map_err(|_| protocol_error("an ASDU over what one APDU carries"))?;
             out.extend_from_slice(&(send << 1).to_le_bytes());
             out.extend_from_slice(&(receive << 1).to_le_bytes());
             out.extend_from_slice(asdu);
@@ -117,13 +118,28 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Apdu>> {
                 command: control[0],
             }
         }
-        _ => Apdu::I {
-            send: u16::from_le_bytes([control[0], control[1]]) >> 1,
-            receive,
-            asdu: body[4..].to_vec(),
-        },
+        _ => {
+            // The control field read, what follows it is the ASDU.
+            body.drain(..4);
+            Apdu::I {
+                send: u16::from_le_bytes([control[0], control[1]]) >> 1,
+                receive,
+                asdu: body,
+            }
+        }
     };
     Ok(Some(apdu))
+}
+
+/// Write `apdu` whole and flush it.
+///
+/// # Errors
+/// An ASDU over [`MAX_ASDU`], or a peer that went away.
+pub fn write(writer: &mut impl Write, apdu: &Apdu) -> Result<()> {
+    writer
+        .write_all(&encode(apdu)?)
+        .map_err(|e| classify("writing an APDU", &e))?;
+    writer.flush().map_err(|e| classify("flushing an APDU", &e))
 }
 
 #[cfg(test)]

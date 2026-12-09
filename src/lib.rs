@@ -51,7 +51,6 @@ pub mod station;
 
 #[cfg(feature = "default")]
 use std::{
-    io::Write,
     net::{TcpListener, TcpStream},
     time::Duration,
 };
@@ -64,7 +63,7 @@ pub use station::{Asdu, Station};
 use transport::{
     ArrivalIdentity, Arrived, Configured, Directions, Pool, Pooled, Taken, Transport,
     deadline::Within,
-    error::{Result, TransportError, classify, protocol_error},
+    error::{Result, TransportError, protocol_error},
     listening::{Accepting, Listening},
     loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback},
     pool::alive,
@@ -76,6 +75,7 @@ use xcore::settings::{Read, Settings};
 
 /// The controlling station's side of one connection, data transfer started.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Controller {
     stream: TcpStream,
     sent: u16,
@@ -176,17 +176,12 @@ impl Controller {
     }
 
     fn write(&mut self, apdu: &Apdu) -> Result<()> {
-        self.stream
-            .write_all(&apci::encode(apdu)?)
-            .map_err(|e| classify("writing an APDU", &e))?;
-        self.stream
-            .flush()
-            .map_err(|e| classify("flushing an APDU", &e))
+        apci::write(&mut self.stream, apdu)
     }
 }
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Iec104Transport {
     bind: String,
     timeout: Option<Duration>,
@@ -330,7 +325,7 @@ impl Configured for Iec104Transport {
         self
     }
 
-    /// Each callers turn on a Receive Location counted on clock.
+    /// Each caller's turn on a Receive Location counted on clock.
     fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
         self.receiving = self.receiving.timed_by(clock);
         self
@@ -381,7 +376,7 @@ impl Loopback for Iec104Transport {
     }
 
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let mut controller = self.clone().connect(address)?;
+        let mut controller = self.connect(address)?;
         for asdu in payload.chunks(MAX_ASDU) {
             controller.send_asdu(asdu)?;
         }
@@ -392,6 +387,7 @@ impl Loopback for Iec104Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use transport::payload::edge_payloads;
 
     #[test]

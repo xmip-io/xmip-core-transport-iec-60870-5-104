@@ -2,18 +2,17 @@
 //! and TESTFR answered on the way, each I frame's ASDU acknowledged by an S
 //! frame once its receive cycle has ended.
 
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use transport::answer::Answer;
 use transport::deadline::Within;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::serving::{Open, Turn};
 use transport::{Acknowledgement, Arrived, Verdict};
 
-use crate::apci::{self, Apdu};
+use crate::apci::{self, Apdu, write};
 
 /// The cause of transmission's low six bits (IEC 60870-5-101 section
 /// 7.2.3): activation, and its confirmation.
@@ -42,6 +41,7 @@ pub struct Asdu {
 
 /// The controlled station's side of one connection, each read within its
 /// turn.
+#[derive(Debug)]
 pub struct Station {
     stream: Within,
     peer: SocketAddr,
@@ -215,11 +215,4 @@ fn negative_confirmation(asdu: &[u8]) -> Option<Vec<u8>> {
     let mut mirrored = asdu.to_vec();
     mirrored[CAUSE] = (cause & TEST) | NEGATIVE | confirmation;
     Some(mirrored)
-}
-
-fn write(stream: &mut impl Write, apdu: &Apdu) -> Result<()> {
-    stream
-        .write_all(&apci::encode(apdu)?)
-        .map_err(|e| classify("writing an APDU", &e))?;
-    stream.flush().map_err(|e| classify("flushing an APDU", &e))
 }
