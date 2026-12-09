@@ -113,10 +113,10 @@ impl Station {
                             self.received
                         )));
                     }
-                    self.received = (self.received + 1) & 0x7fff;
+                    self.received = self.received.wrapping_add(1) & 0x7fff;
                     return Ok(Some(Asdu {
                         origin_uri: format!("iec104://{}?send={send}", self.peer),
-                        bytes: asdu,
+                        bytes: asdu.into_owned(),
                         receive: self.received,
                     }));
                 }
@@ -159,7 +159,7 @@ impl Station {
                         &Apdu::I {
                             send,
                             receive,
-                            asdu,
+                            asdu: asdu.into(),
                         },
                     )
                 }
@@ -168,7 +168,7 @@ impl Station {
             Verdict::Failed => held.shut(),
         });
         Ok(Some(
-            Arrived::whole(asdu.origin_uri, asdu.bytes, acknowledgement).from_peer(self.peer),
+            Arrived::whole(asdu.origin_uri, asdu.bytes, acknowledgement).observing_peer(self.peer),
         ))
     }
 
@@ -191,7 +191,7 @@ impl Station {
         })
     }
 
-    fn send(&mut self, apdu: &Apdu) -> Result<()> {
+    fn send(&mut self, apdu: &Apdu<'_>) -> Result<()> {
         write(&mut self.stream, apdu)
     }
 }
@@ -213,6 +213,6 @@ fn negative_confirmation(asdu: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     let mut mirrored = asdu.to_vec();
-    mirrored[CAUSE] = (cause & TEST) | NEGATIVE | confirmation;
+    *mirrored.get_mut(CAUSE)? = (cause & TEST) | NEGATIVE | confirmation;
     Some(mirrored)
 }
