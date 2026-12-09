@@ -482,13 +482,14 @@ mod tests {
 
     #[test]
     fn iec_60870_5_104_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::{Applies, Given};
-        assert_eq!(Iec104Transport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [("timeout".to_string(), Given::Text("20s".to_string()))];
-        let built = Iec104Transport::open("0.0.0.0:2404", Applies::Receive, &given).expect("built");
+        use xcore::settings::{Applies, given};
+        Iec104Transport::SETTINGS.assert_sound();
+        let settings = [given("timeout", "20s")];
+        let built =
+            Iec104Transport::open("0.0.0.0:2404", Applies::Receive, &settings).expect("built");
         assert_eq!(built.timeout, Some(Duration::from_secs(20)));
-        let given = [("t1".to_string(), Given::Text("15s".to_string()))];
-        let Err(refused) = Iec104Transport::open("0.0.0.0:2404", Applies::Send, &given) else {
+        let settings = [given("t1", "15s")];
+        let Err(refused) = Iec104Transport::open("0.0.0.0:2404", Applies::Send, &settings) else {
             panic!("t1 is not a setting");
         };
         assert!(refused.message.contains("\"t1\""), "{}", refused.message);
