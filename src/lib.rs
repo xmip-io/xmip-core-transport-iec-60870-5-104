@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads IEC 60870-5-104 a Party sent: a length or offset that does not fit is \
+                  refused, never a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as IEC 60870-5-104 application service data units.
 //! One ASDU is one Stream: the APCI around it carries the sequence numbers
@@ -51,7 +60,6 @@ pub mod station;
 
 #[cfg(feature = "default")]
 use std::{
-    io::Write,
     net::{TcpListener, TcpStream},
     time::Duration,
 };
@@ -63,8 +71,9 @@ pub use station::{Asdu, Station};
 #[cfg(feature = "default")]
 use transport::{
     ArrivalIdentity, Arrived, Configured, Directions, Pool, Pooled, Taken, Transport,
+    configured::Keeping,
     deadline::Within,
-    error::{Result, TransportError, classify, protocol_error},
+    error::{Result, TransportError, protocol_error},
     listening::{Accepting, Listening},
     loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback},
     pool::alive,
@@ -76,6 +85,7 @@ use xcore::settings::{Read, Settings};
 
 /// The controlling station's side of one connection, data transfer started.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Controller {
     stream: TcpStream,
     sent: u16,
@@ -116,9 +126,9 @@ impl Controller {
         self.write(&Apdu::I {
             send,
             receive: 0,
-            asdu: asdu.to_vec(),
+            asdu: asdu.into(),
         })?;
-        self.sent = (self.sent + 1) & 0x7fff;
+        self.sent = self.sent.wrapping_add(1) & 0x7fff;
         loop {
             match apci::read(&mut self.stream)? {
                 Some(Apdu::I {
@@ -131,7 +141,7 @@ impl Controller {
                         .is_some_and(|c| c & station::NEGATIVE != 0) =>
                 {
                     self.write(&Apdu::S {
-                        receive: (theirs + 1) & 0x7fff,
+                        receive: theirs.wrapping_add(1) & 0x7fff,
                     })?;
                     return Ok(Err(TransportError::permanent(
                         "the station confirmed the command negatively: refused, not to be \
@@ -175,18 +185,13 @@ impl Controller {
         })
     }
 
-    fn write(&mut self, apdu: &Apdu) -> Result<()> {
-        self.stream
-            .write_all(&apci::encode(apdu)?)
-            .map_err(|e| classify("writing an APDU", &e))?;
-        self.stream
-            .flush()
-            .map_err(|e| classify("flushing an APDU", &e))
+    fn write(&mut self, apdu: &Apdu<'_>) -> Result<()> {
+        apci::write(&mut self.stream, apdu)
     }
 }
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Iec104Transport {
     bind: String,
     timeout: Option<Duration>,
@@ -323,24 +328,13 @@ impl Configured for Iec104Transport {
         Ok(Self::new(address))
     }
 
-    /// Each controlling station's turn on a Receive Location taking at
-    /// most `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.receiving = self.receiving.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.receiving = self.receiving.timed_by(clock);
-        self
-    }
-
     /// The listener every receive takes from, bound where a Receive
-    /// Location listens for controlling stations.
-    fn listening(&self) -> Result<Option<&str>> {
-        self.receiving.bound(|| self.bind()).map(Some)
-    }
+    /// Location listens for controlling stations, and each one's turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.receiving,
+        kept_mut: |me| &mut me.receiving,
+        bind: Self::bind,
+    });
 }
 
 #[cfg(feature = "default")]
@@ -364,7 +358,7 @@ impl Accepting for Iec104Transport {
             origin = asdu.origin_uri;
             bytes.extend_from_slice(&asdu.bytes);
         }
-        Ok(Taken::new(origin, bytes).from_peer(station.peer()))
+        Ok(Taken::new(origin, bytes).observing_peer(station.peer()))
     }
 }
 
@@ -381,7 +375,7 @@ impl Loopback for Iec104Transport {
     }
 
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let mut controller = self.clone().connect(address)?;
+        let mut controller = self.connect(address)?;
         for asdu in payload.chunks(MAX_ASDU) {
             controller.send_asdu(asdu)?;
         }
@@ -392,6 +386,8 @@ impl Loopback for Iec104Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+    use std::io::Write;
     use transport::payload::edge_payloads;
 
     #[test]
@@ -506,8 +502,8 @@ mod tests {
         let arrived = loopback.round(&long).expect("thirteen I frames");
         assert_eq!(arrived.bytes, long);
         assert!(arrived.origin_uri.ends_with("?send=12"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(&long).is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(&long), None);
     }
 
     #[test]
@@ -542,7 +538,7 @@ mod tests {
         assert_eq!(second.bytes[0], 0x64);
         assert!(second.origin_uri.ends_with("?send=1"));
         station.acknowledge(&second).expect("S frame");
-        assert!(station.next_asdu().expect("stopped").is_none());
+        assert_matches!(station.next_asdu().expect("stopped"), None);
         controller.join().expect("thread").expect("controlling");
     }
 
@@ -575,7 +571,7 @@ mod tests {
             let early = apci::encode(&Apdu::I {
                 send: 0,
                 receive: 0,
-                asdu: vec![1],
+                asdu: vec![1].into(),
             })
             .expect("encode");
             stream.write_all(&early).expect("writing");
@@ -584,13 +580,13 @@ mod tests {
         let error = station.next_asdu().expect_err("early");
         assert!(!error.retryable);
         rogue.join().expect("thread");
-        assert!(
+        assert_matches!(
             apci::encode(&Apdu::I {
                 send: 0,
                 receive: 0,
-                asdu: vec![0; MAX_ASDU + 1]
-            })
-            .is_err()
+                asdu: vec![0; MAX_ASDU + 1].into()
+            }),
+            Err(_)
         );
     }
 }

@@ -2,18 +2,17 @@
 //! and TESTFR answered on the way, each I frame's ASDU acknowledged by an S
 //! frame once its receive cycle has ended.
 
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use transport::answer::Answer;
 use transport::deadline::Within;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::serving::{Open, Turn};
 use transport::{Acknowledgement, Arrived, Verdict};
 
-use crate::apci::{self, Apdu};
+use crate::apci::{self, Apdu, write};
 
 /// The cause of transmission's low six bits (IEC 60870-5-101 section
 /// 7.2.3): activation, and its confirmation.
@@ -42,6 +41,7 @@ pub struct Asdu {
 
 /// The controlled station's side of one connection, each read within its
 /// turn.
+#[derive(Debug)]
 pub struct Station {
     stream: Within,
     peer: SocketAddr,
@@ -113,10 +113,10 @@ impl Station {
                             self.received
                         )));
                     }
-                    self.received = (self.received + 1) & 0x7fff;
+                    self.received = self.received.wrapping_add(1) & 0x7fff;
                     return Ok(Some(Asdu {
                         origin_uri: format!("iec104://{}?send={send}", self.peer),
-                        bytes: asdu,
+                        bytes: asdu.into_owned(),
                         receive: self.received,
                     }));
                 }
@@ -159,7 +159,7 @@ impl Station {
                         &Apdu::I {
                             send,
                             receive,
-                            asdu,
+                            asdu: asdu.into(),
                         },
                     )
                 }
@@ -168,7 +168,7 @@ impl Station {
             Verdict::Failed => held.shut(),
         });
         Ok(Some(
-            Arrived::whole(asdu.origin_uri, asdu.bytes, acknowledgement).from_peer(self.peer),
+            Arrived::whole(asdu.origin_uri, asdu.bytes, acknowledgement).observing_peer(self.peer),
         ))
     }
 
@@ -191,7 +191,7 @@ impl Station {
         })
     }
 
-    fn send(&mut self, apdu: &Apdu) -> Result<()> {
+    fn send(&mut self, apdu: &Apdu<'_>) -> Result<()> {
         write(&mut self.stream, apdu)
     }
 }
@@ -213,13 +213,6 @@ fn negative_confirmation(asdu: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     let mut mirrored = asdu.to_vec();
-    mirrored[CAUSE] = (cause & TEST) | NEGATIVE | confirmation;
+    *mirrored.get_mut(CAUSE)? = (cause & TEST) | NEGATIVE | confirmation;
     Some(mirrored)
-}
-
-fn write(stream: &mut impl Write, apdu: &Apdu) -> Result<()> {
-    stream
-        .write_all(&apci::encode(apdu)?)
-        .map_err(|e| classify("writing an APDU", &e))?;
-    stream.flush().map_err(|e| classify("flushing an APDU", &e))
 }

@@ -4,7 +4,8 @@
 //! numbers, S for an acknowledgement, U for the start, stop and test
 //! commands.
 
-use std::io::Read;
+use std::borrow::Cow;
+use std::io::{Read, Write};
 
 use transport::error::{Result, classify, protocol_error};
 
@@ -23,14 +24,14 @@ pub const STOPDT_CON: u8 = 0x23;
 pub const TESTFR_ACT: u8 = 0x43;
 pub const TESTFR_CON: u8 = 0x83;
 
-/// One APDU, by format.
+/// One APDU, by format: an ASDU to send is lent, one read is owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Apdu {
+pub enum Apdu<'a> {
     /// Information: the send and receive sequence numbers and an ASDU.
     I {
         send: u16,
         receive: u16,
-        asdu: Vec<u8>,
+        asdu: Cow<'a, [u8]>,
     },
     /// Supervisory: a receive sequence number, acknowledging up to it.
     S { receive: u16 },
@@ -42,31 +43,29 @@ pub enum Apdu {
 ///
 /// # Errors
 /// An ASDU over [`MAX_ASDU`].
-pub fn encode(apdu: &Apdu) -> Result<Vec<u8>> {
-    let mut out = vec![START, 4];
+pub fn encode(apdu: &Apdu<'_>) -> Result<Vec<u8>> {
     match apdu {
         Apdu::I {
             send,
             receive,
             asdu,
         } => {
-            if asdu.len() > MAX_ASDU {
-                return Err(protocol_error("an ASDU over what one APDU carries"));
-            }
-            out[1] = u8::try_from(4 + asdu.len()).unwrap_or(u8::MAX);
-            out.extend_from_slice(&(send << 1).to_le_bytes());
-            out.extend_from_slice(&(receive << 1).to_le_bytes());
-            out.extend_from_slice(asdu);
+            let length = asdu
+                .len()
+                .checked_add(4)
+                .filter(|&length| length <= MAX_APDU)
+                .and_then(|length| u8::try_from(length).ok())
+                .ok_or_else(|| protocol_error("an ASDU over what one APDU carries"))?;
+            let [s0, s1] = (send << 1).to_le_bytes();
+            let [r0, r1] = (receive << 1).to_le_bytes();
+            Ok([[START, length, s0, s1, r0, r1].as_slice(), asdu.as_ref()].concat())
         }
         Apdu::S { receive } => {
-            out.extend_from_slice(&[0x01, 0x00]);
-            out.extend_from_slice(&(receive << 1).to_le_bytes());
+            let [r0, r1] = (receive << 1).to_le_bytes();
+            Ok(vec![START, 4, 0x01, 0x00, r0, r1])
         }
-        Apdu::U { command } => {
-            out.extend_from_slice(&[*command, 0x00, 0x00, 0x00]);
-        }
+        Apdu::U { command } => Ok(vec![START, 4, *command, 0x00, 0x00, 0x00]),
     }
-    Ok(out)
 }
 
 /// Read one APDU, or `None` when the peer closed between APDUs.
@@ -74,7 +73,7 @@ pub fn encode(apdu: &Apdu) -> Result<Vec<u8>> {
 /// # Errors
 /// A connection that closes mid-APDU, no start byte, a length under four
 /// or over [`MAX_APDU`], or a U command that does not exist.
-pub fn read(reader: &mut impl Read) -> Result<Option<Apdu>> {
+pub fn read(reader: &mut impl Read) -> Result<Option<Apdu<'static>>> {
     let mut head = [0u8; 2];
     let first = reader
         .read(&mut head[..1])
@@ -96,9 +95,11 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Apdu>> {
     reader
         .read_exact(&mut body)
         .map_err(|e| classify("reading the APDU", &e))?;
-    let control = [body[0], body[1], body[2], body[3]];
-    let receive = u16::from_le_bytes([control[2], control[3]]) >> 1;
-    let apdu = match control[0] & 0x03 {
+    let Some(&[c0, c1, c2, c3]) = body.first_chunk::<4>() else {
+        return Err(protocol_error("an APDU length outside four to 253"));
+    };
+    let receive = u16::from_le_bytes([c2, c3]) >> 1;
+    let apdu = match c0 & 0x03 {
         0x01 => Apdu::S { receive },
         0x03 => {
             if ![
@@ -109,25 +110,40 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Apdu>> {
                 TESTFR_ACT,
                 TESTFR_CON,
             ]
-            .contains(&control[0])
+            .contains(&c0)
             {
                 return Err(protocol_error("a U command that does not exist"));
             }
-            Apdu::U {
-                command: control[0],
+            Apdu::U { command: c0 }
+        }
+        _ => {
+            // The control field read, what follows it is the ASDU.
+            body.drain(..4);
+            Apdu::I {
+                send: u16::from_le_bytes([c0, c1]) >> 1,
+                receive,
+                asdu: Cow::Owned(body),
             }
         }
-        _ => Apdu::I {
-            send: u16::from_le_bytes([control[0], control[1]]) >> 1,
-            receive,
-            asdu: body[4..].to_vec(),
-        },
     };
     Ok(Some(apdu))
 }
 
+/// Write `apdu` whole and flush it.
+///
+/// # Errors
+/// An ASDU over [`MAX_ASDU`], or a peer that went away.
+pub fn write(writer: &mut impl Write, apdu: &Apdu<'_>) -> Result<()> {
+    writer
+        .write_all(&encode(apdu)?)
+        .map_err(|e| classify("writing an APDU", &e))?;
+    writer.flush().map_err(|e| classify("flushing an APDU", &e))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -136,12 +152,12 @@ mod tests {
             Apdu::I {
                 send: 5,
                 receive: 3,
-                asdu: vec![0x0d, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a, 0x00, 0x00],
+                asdu: vec![0x0d, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a, 0x00, 0x00].into(),
             },
             Apdu::I {
                 send: 32767,
                 receive: 0,
-                asdu: Vec::new(),
+                asdu: Cow::Borrowed(&[]),
             },
             Apdu::S { receive: 7 },
             Apdu::U {
@@ -165,21 +181,22 @@ mod tests {
 
     #[test]
     fn what_is_not_an_apdu_is_refused() {
-        assert!(read(&mut &[][..]).expect("closed").is_none());
-        assert!(read(&mut &[0x69, 4, 0, 0, 0, 0][..]).is_err(), "start");
-        assert!(read(&mut &[0x68, 3, 0, 0, 0][..]).is_err(), "short");
-        assert!(
-            read(&mut &[0x68, 4, 0x33, 0, 0, 0][..]).is_err(),
+        assert_matches!(read(&mut &[][..]).expect("closed"), None);
+        assert_matches!(read(&mut &[0x69, 4, 0, 0, 0, 0][..]), Err(_), "start");
+        assert_matches!(read(&mut &[0x68, 3, 0, 0, 0][..]), Err(_), "short");
+        assert_matches!(
+            read(&mut &[0x68, 4, 0x33, 0, 0, 0][..]),
+            Err(_),
             "U command"
         );
-        assert!(read(&mut &[0x68, 6, 0, 0, 0][..]).is_err(), "cut off");
-        assert!(
+        assert_matches!(read(&mut &[0x68, 6, 0, 0, 0][..]), Err(_), "cut off");
+        assert_matches!(
             encode(&Apdu::I {
                 send: 0,
                 receive: 0,
-                asdu: vec![0; MAX_ASDU + 1]
-            })
-            .is_err()
+                asdu: vec![0; MAX_ASDU + 1].into()
+            }),
+            Err(_)
         );
     }
 }
